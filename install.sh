@@ -68,6 +68,7 @@ mkdir -p "$BIN" "$DATA"
 for f in osu-report osu-stats osu-session-watch.sh; do
     install -m 755 "$SRC/bin/$f" "$BIN/$f" && ok "$f"
 done
+install -m 644 "$SRC/bin/osu-report-ui.html" "$BIN/osu-report-ui.html" && ok "osu-report-ui.html"
 
 case ":$PATH:" in
     *":$BIN:"*) ok "~/.local/bin is on your PATH" ;;

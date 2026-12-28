@@ -4,8 +4,8 @@ Close osu!, and a dashboard of your session opens by itself.
 
 ![The dashboard](docs/dashboard.jpg)
 
-Runs entirely on your machine. Nothing leaves it except a request to osu!'s API
-for your own scores.
+Runs entirely on your machine. It only talks to osu!'s own servers, to fetch your
+scores, replays and beatmap artwork.
 
 ---
 

@@ -34,7 +34,6 @@ import importlib.util
 import json
 import math
 import os
-import random
 import re
 import shutil
 import subprocess
@@ -44,6 +43,8 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, median
@@ -62,12 +63,13 @@ def find_stats():
 
 
 STATS_PATH = find_stats()
+# the page itself: markup, styles, script and font, sitting next to this script
+UI_PATH = Path(__file__).resolve().parent / "osu-report-ui.html"
 
 # HTML reports are bulky and disposable — the durable record is the jsonl logs
 # plus the Markdown digests, which are tiny.
 KEEP_REPORTS = 5
 KEEP_BRIEFS = 40
-EMBED_FONT = False
 
 # osu!'s hue palette, as used by lazer and osu-web.
 OSU = {
@@ -98,69 +100,11 @@ ost = load_stats_module()
 # Windows as well as Linux
 DATA_DIR = ost.DATA_DIR
 REPORT_DIR = DATA_DIR / "reports"
-FONT_PATH = DATA_DIR / "fonts" / "rubik.woff2"
 IMG_CACHE = DATA_DIR / "images"
+MAP_CACHE = IMG_CACHE / "maps"
 
 
 # ------------------------------------------------------------------- theme --
-
-def font_face():
-    """
-    Embed Rubik as the stand-in for lazer's Torus, which isn't redistributable.
-
-    Off by default: Rubik is installed system-wide here and the CSS stack falls
-    through to it, so inlining 150 KB into every report would trade 60% of each
-    file's size for nothing. --embed-font turns it on for a report you intend to
-    send somewhere else.
-    """
-    if not EMBED_FONT or not FONT_PATH.exists():
-        return ""
-    try:
-        b64 = base64.b64encode(FONT_PATH.read_bytes()).decode()
-    except OSError:
-        return ""
-    return (f"@font-face{{font-family:'Torus Sub';src:url(data:font/woff2;base64,{b64})"
-            f" format('woff2-variations');font-weight:300 900;font-display:swap}}")
-
-
-def triangles(w=520, h=420, n=30, color="#ffffff", lo=0.02, hi=0.075, seed=4,
-              smin=0.06, smax=0.30):
-    """
-    lazer's signature background motif, as a tiling data URI.
-
-    Equilateral triangles, upright, scattered at varying size and opacity —
-    the static equivalent of the field that drifts upward in the client.
-    Keep the opacity low on the page backdrop: it should read as texture, not
-    as content competing with the numbers on top of it.
-    """
-    rnd = random.Random(seed)
-    shapes = []
-    for _ in range(n):
-        size = rnd.uniform(w * smin, w * smax)
-        cx, cy = rnd.uniform(0, w), rnd.uniform(0, h)
-        half, height = size / 2, size * 0.866
-        pts = f"{cx:.1f},{cy - height * 2 / 3:.1f} " \
-              f"{cx - half:.1f},{cy + height / 3:.1f} " \
-              f"{cx + half:.1f},{cy + height / 3:.1f}"
-        shapes.append(f"<polygon points='{pts}' fill='{color}' fill-opacity='{rnd.uniform(lo, hi):.3f}'/>")
-    svg = (f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' "
-           f"viewBox='0 0 {w} {h}'>{''.join(shapes)}</svg>")
-    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
-
-
-# lazer groups mods by category and colours them accordingly.
-MOD_CATEGORY = {
-    "EZ": "reduction", "NF": "reduction", "HT": "reduction", "DC": "reduction",
-    "HR": "increase", "SD": "increase", "PF": "increase", "DT": "increase",
-    "NC": "increase", "HD": "increase", "FL": "increase", "AC": "increase",
-    "BL": "increase", "SG": "increase",
-    "RX": "automation", "AP": "automation", "SO": "automation", "CN": "automation",
-    "TP": "automation",
-}
-
-
-def mod_class(acronym):
-    return "mod-" + MOD_CATEGORY.get(acronym.upper(), "fun")
 
 
 # ------------------------------------------------------------------ helpers --
@@ -173,6 +117,31 @@ def parse_iso(s):
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def timeline(history, snap):
+    """Snapshots to draw, minus any saved while the clock was wrong.
+
+    History is append-only, so file order is the true order. Anything dated
+    after now is wrong for certain. From the rest, keep the longest run whose
+    dates never go backwards: a few mistimed snapshots, even several in a row,
+    can't outvote the good ones around them.
+    """
+    now = parse_iso(snap.get("timestamp"))
+    rows = [(parse_iso(h.get("timestamp")), h) for h in history]
+    rows = [r for r in rows if r[0] and (not now or r[0] <= now)]
+
+    ends, tails, before = [], [], []    # longest non-decreasing subsequence
+    for i, (when, _) in enumerate(rows):
+        n = bisect_right(ends, when)
+        before.append(tails[n - 1] if n else None)
+        ends[n:n + 1] = [when]
+        tails[n:n + 1] = [i]
+    keep, i = [], tails[-1] if tails else None
+    while i is not None:
+        keep.append(rows[i][1])
+        i = before[i]
+    return keep[::-1] + ([snap] if now else [])
 
 
 def local(dt):
@@ -210,13 +179,6 @@ def fmt_dur(seconds):
 
 def esc(s):
     return html.escape(str(s if s is not None else ""))
-
-
-def pct_rank(values, v):
-    """Fraction of `values` that v is better than (lower is better)."""
-    if not values:
-        return 0.5
-    return sum(1 for x in values if x > v) / len(values)
 
 
 def percentile(values, q):
@@ -270,12 +232,6 @@ GRADE_COLORS = {
 
 GRADE_LABELS = {"XH": "SS", "X": "SS", "SH": "S", "S": "S", "F": "F"}
 
-# SS and S are both gold in osu!; split them light/dark so a ring stays
-# readable without inventing a colour that means nothing
-GRADE_RING_COLORS = {"SS": "#ffd966", "S": "#eeaa00", "A": "#b3d944",
-                     "B": "#66ccff", "C": "#aa88ff", "D": "#ff6666",
-                     "F": "#8b7f92"}
-
 
 def grade_of(score):
     """Prefer the API's own grade; fall back to accuracy when absent."""
@@ -321,1116 +277,98 @@ def nice_ticks(lo, hi, n=4):
     return ticks, start, end
 
 
-def svg_timeseries(points, color, yfmt, invert=False, w=520, h=190, area=True):
-    """points: [(datetime, value)] -> an SVG string, or an empty-state div."""
-    points = [(t, v) for t, v in points if t is not None and v is not None]
-    if len(points) < 2:
-        return "<div class='empty'>not enough data yet</div>"
-    points.sort(key=lambda p: p[0])
-
-    pad_l, pad_r, pad_t, pad_b = 54, 14, 14, 26
-    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
-    vals = [v for _, v in points]
-    ticks, ymin, ymax = nice_ticks(min(vals), max(vals))
-    t0, t1 = points[0][0], points[-1][0]
-    span = (t1 - t0).total_seconds() or 1
-
-    def X(t):
-        return pad_l + (t - t0).total_seconds() / span * pw
-
-    def Y(v):
-        f = (v - ymin) / (ymax - ymin or 1)
-        if invert:
-            f = 1 - f
-        return pad_t + (1 - f) * ph
-
-    uid = f"g{abs(hash((color, w, len(points), vals[0]))) % 100000}"
-    parts = [f"<svg viewBox='0 0 {w} {h}' class='chart' role='img'>"]
-    parts.append(
-        f"<defs><linearGradient id='{uid}' x1='0' y1='0' x2='0' y2='1'>"
-        f"<stop offset='0%' stop-color='{color}' stop-opacity='.32'/>"
-        f"<stop offset='100%' stop-color='{color}' stop-opacity='0'/>"
-        f"</linearGradient></defs>"
-    )
-
-    for tv in ticks:
-        y = Y(tv)
-        if not (pad_t - 1 <= y <= pad_t + ph + 1):
-            continue
-        parts.append(f"<line x1='{pad_l}' y1='{y:.1f}' x2='{w - pad_r}' y2='{y:.1f}' class='grid'/>")
-        parts.append(f"<text x='{pad_l - 8}' y='{y + 3.5:.1f}' class='axis' text-anchor='end'>{esc(yfmt(tv))}</text>")
-
-    line = " ".join(f"{X(t):.1f},{Y(v):.1f}" for t, v in points)
-    if area:
-        floor = pad_t + ph
-        parts.append(f"<polygon points='{pad_l:.1f},{floor} {line} {w - pad_r:.1f},{floor}' fill='url(#{uid})'/>")
-    parts.append(f"<polyline points='{line}' fill='none' stroke='{color}' stroke-width='2' "
-                 f"stroke-linejoin='round' stroke-linecap='round'/>")
-
-    for t, v in points:
-        parts.append(f"<circle class='pt' cx='{X(t):.1f}' cy='{Y(v):.1f}' r='3' fill='{color}' "
-                     f"data-tip='{esc(yfmt(v) + chr(10) + fmt_when(t))}'/>")
-
-    for t, anchor in ((t0, "start"), (t1, "end")):
-        parts.append(f"<text x='{X(t):.1f}' y='{h - 8}' class='axis' text-anchor='{anchor}'>"
-                     f"{esc(local(t).strftime('%d %b'))}</text>")
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def svg_scatter_trend(rows, w=520, h=280):
-    """UR against time, with a least-squares trend line."""
-    pts = [(parse_iso(r.get("played_at")), r.get("ur")) for r in rows]
-    pts = [(t, v) for t, v in pts if t and v]
-    if len(pts) < 3:
-        return "<div class='empty'>not enough replays yet</div>"
-    pts.sort(key=lambda p: p[0])
-
-    pad_l, pad_r, pad_t, pad_b = 54, 14, 14, 26
-    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
-    vals = [v for _, v in pts]
-    ticks, ymin, ymax = nice_ticks(min(vals), max(vals))
-    t0, t1 = pts[0][0], pts[-1][0]
-    span = (t1 - t0).total_seconds() or 1
-
-    def X(t):
-        return pad_l + (t - t0).total_seconds() / span * pw
-
-    def Y(v):
-        return pad_t + (1 - (v - ymin) / (ymax - ymin or 1)) * ph
-
-    parts = [f"<svg viewBox='0 0 {w} {h}' class='chart' role='img' data-cross='1'>"]
-    parts.append(f"<line class='crosshair' x1='0' y1='{pad_t}' x2='0' y2='{pad_t + ph}'/>")
-    parts.append(f"<rect x='{pad_l}' y='{pad_t}' width='{pw}' height='{ph}' "
-                 f"fill='none' pointer-events='all'/>")
-    for tv in ticks:
-        y = Y(tv)
-        if not (pad_t - 1 <= y <= pad_t + ph + 1):
-            continue
-        parts.append(f"<line x1='{pad_l}' y1='{y:.1f}' x2='{w - pad_r}' y2='{y:.1f}' class='grid'/>")
-        parts.append(f"<text x='{pad_l - 8}' y='{y + 3.5:.1f}' class='axis' text-anchor='end'>{tv:.0f}</text>")
-
-    xs = [(t - t0).total_seconds() for t, _ in pts]
-    mx, my = mean(xs), mean(vals)
-    denom = sum((x - mx) ** 2 for x in xs)
-    if denom:
-        slope = sum((x - mx) * (y - my) for x, y in zip(xs, vals)) / denom
-        y_a, y_b = my + slope * (xs[0] - mx), my + slope * (xs[-1] - mx)
-        y_a, y_b = max(ymin, min(ymax, y_a)), max(ymin, min(ymax, y_b))
-        parts.append(f"<line x1='{pad_l}' y1='{Y(y_a):.1f}' x2='{w - pad_r}' y2='{Y(y_b):.1f}' "
-                     f"class='trend'/>")
-
-    for (t, v), r in zip(pts, sorted([r for r in rows if parse_iso(r.get('played_at')) and r.get('ur')],
-                                     key=lambda r: parse_iso(r['played_at']))):
-        c = star_color(r.get("stars"))
-        tip = (f"{r.get('title', '')[:46]}\n"
-               f"UR {v:.0f} · {r.get('stars') or 0:.2f}★\n"
-               f"{fmt_when(t)}")
-        parts.append(f"<circle class='pt' cx='{X(t):.1f}' cy='{Y(v):.1f}' r='4.5' fill='{c}' "
-                     f"fill-opacity='.85' stroke='#150d14' stroke-width='.9' "
-                     f"data-tip='{esc(tip)}'/>")
-
-    for t, anchor in ((t0, "start"), (t1, "end")):
-        parts.append(f"<text x='{X(t):.1f}' y='{h - 8}' class='axis' text-anchor='{anchor}'>"
-                     f"{esc(local(t).strftime('%d %b'))}</text>")
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def svg_donut(slices, note="", size=210, center=None):
-    """
-    Ring chart from stroke-dasharray segments — no arc-path maths, and each
-    segment is a single element that can carry its own tooltip.
-
-    slices: [(label, value, colour)]
-    """
-    slices = [(lab, v, c) for lab, v, c in slices if v]
-    total = sum(v for _, v, _ in slices)
-    if not total:
-        return "<div class='empty'>no data</div>"
-
-    r, sw = 62, 26
-    circ = 2 * math.pi * r
-    cx = cy = size / 2
-    out = [f"<svg viewBox='0 0 {size} {size}' class='donut' role='img'>"]
-    out.append(f"<circle cx='{cx}' cy='{cy}' r='{r}' fill='none' "
-               f"stroke='rgba(255,255,255,.06)' stroke-width='{sw}'/>")
-    acc = 0.0
-    for lab, v, c in slices:
-        frac = v / total
-        seg = frac * circ
-        tip = f"{lab}\n{v:,} ({frac * 100:.1f}%)"
-        out.append(
-            f"<circle class='seg' cx='{cx}' cy='{cy}' r='{r}' fill='none' stroke='{c}' "
-            f"stroke-width='{sw}' stroke-dasharray='{seg:.2f} {circ - seg:.2f}' "
-            f"stroke-dashoffset='{-acc * circ:.2f}' "
-            f"transform='rotate(-90 {cx} {cy})' data-tip='{esc(tip)}'/>")
-        acc += frac
-    # the centre defaults to the dominant slice, but a caller can name a more
-    # useful headline — "30% F" is true and useless as a summary of a session
-    if center is None:
-        biggest = max(slices, key=lambda s: s[1])
-        center = (f"{biggest[1] / total * 100:.0f}%", biggest[0])
-    out.append(f"<text x='{cx}' y='{cy - 2}' class='dn-big' text-anchor='middle'>"
-               f"{esc(center[0])}</text>")
-    out.append(f"<text x='{cx}' y='{cy + 16}' class='dn-sub' text-anchor='middle'>"
-               f"{esc(center[1])}</text>")
-    out.append("</svg>")
-
-    legend = "".join(
-        f"<div class='dn-row'><i style='background:{c}'></i>"
-        f"<span class='dn-l'>{esc(lab)}</span>"
-        f"<span class='dn-v'>{v:,}</span>"
-        f"<span class='dn-p'>{v / total * 100:.1f}%</span></div>"
-        for lab, v, c in slices)
-    foot = f"<div class='dn-note'>{esc(note)}</div>" if note else ""
-    return (f"<div class='donut-wrap'>{''.join(out)}"
-            f"<div class='dn-legend'>{legend}{foot}</div></div>")
-
-
-def linreg(pairs):
-    """(slope, intercept) by least squares, or None when undetermined."""
-    pts = [(x, y) for x, y in pairs if x is not None and y is not None]
-    if len(pts) < 3:
-        return None
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    mx, my = mean(xs), mean(ys)
-    denom = sum((x - mx) ** 2 for x in xs)
-    if not denom:
-        return None
-    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
-    return slope, my - slope * mx
-
-
-def svg_pp_scatter(scores, w=1140, h=340):
-    """
-    Every top play as a point: when it was set against what it was worth.
-
-    The trend line answers the question the table cannot — whether the plays
-    being added lately are worth more than the ones they are replacing.
-    """
-    pts = []
-    for s in scores:
-        t = parse_iso(s.get("ended_at") or s.get("created_at"))
-        pp = s.get("pp")
-        if t and pp:
-            pts.append((t, pp, s))
-    if len(pts) < 3:
-        return "<div class='empty'>not enough dated plays yet</div>"
-    pts.sort(key=lambda p: p[0])
-
-    pad_l, pad_r, pad_t, pad_b = 54, 18, 18, 32
-    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
-    # five divisions keeps the top tick close to the real maximum; four would
-    # round a 43pp best all the way up to 60 and waste a third of the height
-    ticks, ymin, ymax = nice_ticks(0, max(p[1] for p in pts), 5)
-    t0, t1 = pts[0][0], pts[-1][0]
-    span = (t1 - t0).total_seconds() or 1
-
-    def X(t):
-        return pad_l + (t - t0).total_seconds() / span * pw
-
-    def Y(v):
-        return pad_t + (1 - (v - ymin) / (ymax - ymin or 1)) * ph
-
-    out = [f"<svg viewBox='0 0 {w} {h}' class='chart chart-tall' role='img' data-cross='1'>"]
-    out.append(f"<line class='crosshair' x1='0' y1='{pad_t}' x2='0' y2='{pad_t + ph}'/>")
-    out.append(f"<rect x='{pad_l}' y='{pad_t}' width='{pw}' height='{ph}' "
-                 f"fill='none' pointer-events='all'/>")
-    for tv in ticks:
-        y = Y(tv)
-        if not (pad_t - 1 <= y <= pad_t + ph + 1):
-            continue
-        out.append(f"<line x1='{pad_l}' y1='{y:.1f}' x2='{w - pad_r}' y2='{y:.1f}' class='grid'/>")
-        out.append(f"<text x='{pad_l - 9}' y='{y + 3.5:.1f}' class='axis' text-anchor='end'>{tv:.0f}</text>")
-
-    # six evenly spaced date labels along the bottom
-    for i in range(6):
-        t = t0 + (t1 - t0) * (i / 5)
-        anchor = "start" if i == 0 else "end" if i == 5 else "middle"
-        out.append(f"<text x='{X(t):.1f}' y='{h - 10}' class='axis' text-anchor='{anchor}'>"
-                   f"{esc(local(t).strftime('%d %b'))}</text>")
-
-    fit = linreg([((t - t0).total_seconds(), pp) for t, pp, _ in pts])
-    if fit:
-        slope, intercept = fit
-        ya = max(ymin, min(ymax, intercept))
-        yb = max(ymin, min(ymax, slope * span + intercept))
-        out.append(f"<line x1='{pad_l}' y1='{Y(ya):.1f}' x2='{w - pad_r}' y2='{Y(yb):.1f}' "
-                   f"class='trend-pp'/>")
-
-    for t, pp, s in pts:
-        g = grade_of(s)
-        c = GRADE_COLORS.get(g, "#8b7f92")
-        bms = s.get("beatmapset") or {}
-        bm = s.get("beatmap") or {}
-        tip = (f"{bms.get('title', '?')} [{bm.get('version', '')}]\n"
-               f"{pp:.2f}pp · {(s.get('accuracy') or 0) * 100:.2f}% · "
-               f"{GRADE_LABELS.get(g, g[0])} · {bm.get('difficulty_rating') or 0:.2f}★"
-               f" · {bm.get('bpm') or '?'}bpm · AR{bm.get('ar') or '?'}\n"
-               f"{fmt_when(t)}  ({fmt_ago(t)})\n"
-               f"click to open on osu.ppy.sh ↗")
-        url = bm.get("url") or ""
-        # data-series groups the point with the rest of its grade, so hovering
-        # one lifts the whole series and fades the others
-        out.append(
-            f"<a href='{esc(url)}' target='_blank' rel='noopener'>"
-            f"<circle class='pt' cx='{X(t):.1f}' cy='{Y(pp):.1f}' r='5' fill='{c}' "
-            f"fill-opacity='.85' stroke='#150d14' stroke-width='1' "
-            f"data-series='{esc(GRADE_LABELS.get(g, g[0]))}' "
-            f"data-tip='{esc(tip)}'/></a>")
-    out.append("</svg>")
-
-    order = ["SS", "S", "A", "B", "C", "D", "F"]
-    seen = sorted({GRADE_LABELS.get(grade_of(s), grade_of(s)[0]) for _, _, s in pts},
-                  key=lambda g: order.index(g) if g in order else len(order))
-    legend = "".join(
-        f"<span class='lg'><i style='background:"
-        f"{GRADE_COLORS.get(g if g != 'SS' else 'X', '#8b7f92')}'></i>{esc(g)}</span>"
-        for g in seen)
-    legend += "<span class='lg'><i class='lg-line'></i>trend</span>"
-    return "".join(out) + f"<div class='legend'>{legend}</div>"
-
-
 STAR_BANDS = [(0, 2.5, "under 2.5★"), (2.5, 3.0, "2.5 – 3.0★"),
               (3.0, 3.5, "3.0 – 3.5★"), (3.5, 4.0, "3.5 – 4.0★"),
               (4.0, 99, "4.0★ and up")]
 
 
-def render_star_bands(rows):
-    """Median UR per star band — does precision hold up as maps get harder?"""
-    buckets = []
-    for lo, hi, label in STAR_BANDS:
-        vals = [r for r in rows if r.get("ur") and lo <= (r.get("stars") or 0) < hi]
-        if vals:
-            buckets.append((label, lo, hi, [r["ur"] for r in vals],
-                            [r["accuracy"] for r in vals if r.get("accuracy")]))
-    if not buckets:
-        return "<div class='empty'>no replay data yet</div>"
-
-    hi_ur = max(max(u) for _, _, _, u, _ in buckets)
-    out = ["<div class='bands'>"]
-    for label, lo, hi, urs, accs in buckets:
-        med = median(urs)
-        color = star_color((lo + min(hi, lo + 1)) / 2)
-        width = med / hi_ur * 100
-        acc_txt = f"{mean(accs):.1f}% acc" if accs else ""
-        out.append(
-            f"<div class='band'>"
-            f"<div class='band-label'>{esc(label)}<span class='band-n'>{len(urs)} play{'s' if len(urs) != 1 else ''}</span></div>"
-            f"<div class='band-track'><div class='band-fill' style='width:{width:.1f}%;"
-            f"background:linear-gradient(90deg,{color}55,{color})'></div>"
-            f"<span class='band-val'>{med:.0f} UR</span></div>"
-            f"<div class='band-sub'>{esc(acc_txt)}</div>"
-            f"</div>"
-        )
-    out.append("</div>")
-    return "".join(out)
-
-
-def render_acc_histogram(scores):
-    """Where accuracy actually lands across the plays in view."""
-    accs = [(s.get("accuracy") or 0) * 100 for s in scores]
-    if len(accs) < 3:
-        return "<div class='empty'>not enough plays</div>"
-    edges = [(0, 70), (70, 80), (80, 85), (85, 90), (90, 95), (95, 100.01)]
-    labels = ["<70", "70-80", "80-85", "85-90", "90-95", "95+"]
-    counts = [sum(1 for a in accs if lo <= a < hi) for lo, hi in edges]
-    top = max(counts) or 1
-    bars = []
-    for label, c in zip(labels, counts):
-        pct = c / top * 100
-        cls = " zero" if not c else ""
-        bars.append(
-            f"<div class='hbar{cls}'><div class='hbar-col'>"
-            f"<div class='hbar-fill' style='height:{pct:.1f}%'></div></div>"
-            f"<div class='hbar-n'>{c}</div><div class='hbar-l'>{esc(label)}</div></div>"
-        )
-    return f"<div class='hist'>{''.join(bars)}</div>"
-
-
 # -------------------------------------------------------------- play tables --
-
-def play_row(i, score, ur_entry, ur_lo, ur_hi):
-    bm = score.get("beatmap") or {}
-    bms = score.get("beatmapset") or {}
-    stats = score.get("statistics") or {}
-    sr = bm.get("difficulty_rating") or 0
-    sc = star_color(sr)
-    acc = (score.get("accuracy") or 0) * 100
-    pp = score.get("pp")
-    grade = grade_of(score)
-    gc = GRADE_COLORS.get(grade, "#8b8a9b")
-    misses = stats.get("miss") or stats.get("count_miss") or 0
-    combo = score.get("max_combo")
-    when = parse_iso(score.get("ended_at") or score.get("created_at"))
-    mods = mods_of(score)
-
-    if ur_entry and ur_entry.get("ur"):
-        ur = ur_entry["ur"]
-        cls = "ur-good" if ur <= ur_lo else "ur-bad" if ur >= ur_hi else "ur-mid"
-        ur_cell = f"<span class='ur {cls}' title='unstable rate, lower is steadier'>{ur:.0f}</span>"
-    else:
-        ur_cell = "<span class='ur ur-none' title='no replay stored for this score'>–</span>"
-
-    mod_html = "".join(f"<span class='mod {mod_class(m)}'>{esc(m)}</span>" for m in mods) or \
-               "<span class='mod mod-nm'>NM</span>"
-
-    letter = GRADE_LABELS.get(grade, grade[0])
-    g_size = "11px" if len(letter) > 1 else "14px"
-
-    return (
-        f"<div class='play' style='--sr:{sc}'>"
-        f"<div class='p-idx'>{i}</div>"
-        f"<div class='p-star'><span class='sr' style='background:{sc};color:{readable_on(sc)}'>"
-        f"<i>★</i>{sr:.2f}</span></div>"
-        f"<div class='p-map'>"
-        f"<a class='p-title' href='{esc(bm.get('url') or '#')}' target='_blank' "
-        f"rel='noopener' title='open this difficulty on osu.ppy.sh'>"
-        f"{esc(bms.get('title', '?'))}<span class='ext'>↗</span></a>"
-        f"<div class='p-meta'><span class='p-diff'>{esc(bm.get('version', ''))}</span>"
-        f"<span class='p-artist'>{esc(bms.get('artist', ''))}</span></div>"
-        f"</div>"
-        f"<div class='p-mods'>{mod_html}</div>"
-        f"<div class='p-grade'><span class='grade' style='background:{gc};font-size:{g_size}'>"
-        f"{esc(letter)}</span></div>"
-        f"<div class='p-acc'><div class='acc-n'>{acc:.2f}%</div>"
-        f"<div class='acc-bar'><i style='width:{max(0, min(100, (acc - 60) / 40 * 100)):.1f}%'></i></div></div>"
-        f"<div class='p-pp'>{f'{pp:.0f}' if pp else '–'}<small>pp</small></div>"
-        f"<div class='p-ur'>{ur_cell}</div>"
-        f"<div class='p-misc'>"
-        f"{f'<span class=miss>{misses}✕</span>' if misses else '<span class=fc>FC</span>' if combo else ''}"
-        f"<span class='p-when'>{esc(fmt_ago(when))}</span></div>"
-        f"</div>"
-    )
-
-
-def play_table(scores, ur_map, ur_lo, ur_hi, empty_msg):
-    if not scores:
-        return f"<div class='empty'>{esc(empty_msg)}</div>"
-    head = ("<div class='play head'><div class='p-idx'></div><div class='p-star'>diff</div>"
-            "<div class='p-map'>map</div><div class='p-mods'>mods</div><div class='p-grade'></div>"
-            "<div class='p-acc'>accuracy</div><div class='p-pp'>pp</div><div class='p-ur'>UR</div>"
-            "<div class='p-misc'></div></div>")
-    rows = [play_row(i, s, ur_map.get(ost._score_key(s)), ur_lo, ur_hi)
-            for i, s in enumerate(scores, 1)]
-    return f"<div class='plays'>{head}{''.join(rows)}</div>"
 
 
 # ------------------------------------------------------------------- stat ui --
 
-def stat(label, value, sub="", delta_html="", accent=None):
-    style = f" style='color:{accent}'" if accent else ""
-    return (
-        f"<div class='stat'><div class='s-label'>{esc(label)}</div>"
-        f"<div class='s-value'{style}>{value}</div>"
-        f"<div class='s-sub'>{sub}{delta_html}</div></div>"
-    )
-
-
-def delta_html(new, old, fmt=None, invert=False):
-    """
-    Change since the start of the session, formatted by `fmt`.
-    invert=True means a decrease is an improvement (rank, UR).
-    """
-    if new is None or old is None:
-        return ""
-    fmt = fmt or (lambda v: f"{v:,.0f}")
-    d = new - old
-    if not round(d, 4):
-        return "<span class='d flat'>no change</span>"
-    good = (d < 0) if invert else (d > 0)
-    arrow = "▲" if d > 0 else "▼"
-    return f"<span class='d {'up' if good else 'down'}'>{arrow} {fmt(abs(d))}</span>"
-
 
 # ---------------------------------------------------------------------- css --
-
-def build_css(cover=None, ratio=None):
-    tri_page = triangles(640, 540, 30, "#ffffff", .006, .020, seed=11,
-                         smin=.04, smax=.13)
-    tri_hero = triangles(420, 300, 22, "#ffffff", .035, .11, seed=3,
-                         smin=.07, smax=.26)
-    # declared once, shared by the page backdrop and the hero banner
-    cover_var = f'  --cover:url("{cover}");' if cover else "  --cover:none;"
-    if cover and ratio:
-        cover_var += f"\n  --cover-ratio:{ratio};"
-    hero_fallback = "linear-gradient(110deg,var(--pink-d) 0%,#7a3b7d 42%,#4a2a63 100%)"
-    return """
-*{box-sizing:border-box;margin:0;padding:0}
-""" + font_face() + """
-:root{
-  --bg:#1a1017; --bg2:#251728;
-  --panel:rgba(255,255,255,.055); --panel2:rgba(255,255,255,.028);
-  --line:rgba(255,255,255,.09);
-  /* --faint carries axis labels and timestamps; #7d7186 measured 3.76:1 on
-     the cover backdrop, under the 4.5:1 AA floor for small text */
-  --text:#f2eef4; --dim:#b0a3b5; --faint:#908399;
-  --pink:#ff66ab; --pink-d:#cc5288; --purple:#8866ee; --purple-l:#aa88ff;
-  --blue:#66ccff; --yellow:#ffcc22; --green:#b3d944; --red:#ff6666;
-COVER_VAR
-  --mono:"JetBrains Mono","JetBrainsMono Nerd Font",ui-monospace,monospace;
-  --sans:"Torus Sub","Rubik","Varela Round",system-ui,-apple-system,sans-serif;
-  --r:14px;
-}
-/* The base colour lives on html, not body: a z-index:-1 child paints *before*
-   its parent's own background, so an opaque body would hide .bg entirely. */
-html{background:var(--bg)}
-body{
-  font-family:var(--sans); color:var(--text); line-height:1.5;
-  font-optical-sizing:auto; background:transparent;
-  min-height:100vh; padding:0 0 60px;
-  -webkit-font-smoothing:antialiased;
-}
-/* Backdrop stack, bottom to top: the profile cover blurred out of focus,
-   a heavy dark wash so body text keeps its contrast, then the glows and
-   triangles. Sits behind all content via z-index. */
-.bg{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
-.bg-img{position:absolute;inset:-60px;background:var(--cover) center/cover no-repeat;
-  filter:blur(30px) saturate(1.3);transform:scale(1.07)}
-.bg::after{content:"";position:absolute;inset:0;
-  background:
-    url("TRI_PAGE"),
-    radial-gradient(1200px 700px at 8% -10%, rgba(255,102,171,.14), transparent 60%),
-    radial-gradient(1000px 600px at 92% 4%, rgba(136,102,238,.14), transparent 58%),
-    linear-gradient(170deg, rgba(24,14,26,.74) 0%, rgba(18,11,19,.84) 46%, rgba(13,8,14,.90) 100%);
-}
-.wrap{max-width:1280px;margin:0 auto;padding:0 26px}
-
-/* toolbar — lazer's top bar */
-.toolbar{background:rgba(10,6,10,.88);border-bottom:1px solid rgba(255,255,255,.06);
-  backdrop-filter:blur(12px);margin-bottom:26px;position:sticky;top:0;z-index:50}
-.toolbar .wrap{display:flex;align-items:center;gap:8px;height:52px}
-/* the osu! mark: outlined by default, filling pink on hover, as on osu.ppy.sh */
-.tb-logo{width:34px;height:34px;border-radius:50%;flex:none;
-  display:grid;place-items:center;text-decoration:none;
-  border:2px solid #fff;background:transparent;color:#fff;
-  font-weight:700;font-size:11.5px;letter-spacing:-.3px;
-  transition:background-color .18s ease, box-shadow .18s ease, transform .18s ease}
-.tb-logo:hover{background:var(--pink);box-shadow:0 0 20px rgba(255,102,171,.6);
-  transform:scale(1.07)}
-.tb-logo:active{transform:scale(.98)}
-.tb-item{font-size:13px;font-weight:500;color:var(--dim);padding:0 14px;height:52px;
-  display:flex;align-items:center;border-bottom:3px solid transparent;
-  text-decoration:none;transition:color .12s,border-color .12s}
-.tb-item:hover{color:#fff;border-bottom-color:rgba(255,102,171,.5)}
-.tb-item.on{color:#fff;border-bottom-color:var(--pink)}
-.tb-right{margin-left:auto;display:flex;align-items:center;gap:14px;
-  font-size:12px;color:var(--faint);font-family:var(--mono)}
-section[id]{scroll-margin-top:64px}
-
-/* hero — the cover shown whole, then the profile row beneath it, the way
-   osu-web lays out a player page. No triangles here; the artwork is the point. */
-.hero{position:relative;overflow:hidden;border-radius:20px;
-  background:rgba(14,8,17,.66);border:1px solid var(--line);
-  box-shadow:0 16px 44px rgba(0,0,0,.5)}
-.hero-banner{position:relative;width:100%;
-  aspect-ratio:var(--cover-ratio,1000/260);max-height:340px;
-  background:var(--cover) center/cover no-repeat}
-/* the level bar and grade chips sit in the lower third, so it has to be dark
-   enough for them regardless of what the artwork does there */
-.hero-fade{position:absolute;inset:0;background:linear-gradient(180deg,
-  rgba(14,8,17,0) 28%,rgba(14,8,17,.38) 56%,rgba(14,8,17,.80) 80%,
-  rgba(14,8,17,.97) 100%)}
-.hero-body{position:relative;display:flex;align-items:flex-end;gap:22px;
-  flex-wrap:wrap;padding:0 26px 20px;margin-top:-52px}
-/* no cover: fall back to the original gradient band */
-.hero.plain{background:HERO_FALLBACK;padding-top:24px}
-.hero.plain .hero-body{margin-top:0;padding-top:0}
-.avatar-link{display:block;flex:none;line-height:0}
-.avatar{width:92px;height:92px;border-radius:20px;object-fit:cover;display:block;
-  border:3px solid rgba(255,255,255,.22);box-shadow:0 10px 30px rgba(0,0,0,.62)}
-.avatar.ph{display:grid;place-items:center;background:rgba(0,0,0,.3);
-  font-size:34px;font-weight:700;color:#fff}
-.who h1{font-size:32px;font-weight:700;letter-spacing:-.4px;line-height:1.1;
-  text-shadow:0 2px 12px rgba(0,0,0,.4)}
-.who .sub{color:rgba(255,255,255,.82);font-size:13.5px;margin-top:5px;
-  display:flex;gap:14px;flex-wrap:wrap;align-items:center}
-.who .sub b{font-weight:600;color:#fff}
-.spacer{flex:1}
-/* chips sit over the brighter end of the cover, so they carry their own scrim */
-.tag{font-size:11.5px;font-weight:500;color:rgba(255,255,255,.95);
-  border-radius:999px;padding:7px 15px;background:rgba(8,5,12,.52);
-  border:1px solid rgba(255,255,255,.18);backdrop-filter:blur(4px)}
-.hero-side{display:flex;flex-direction:column;align-items:flex-end;gap:10px}
-.lvl{display:flex;align-items:center;gap:10px;font-size:12px;color:rgba(255,255,255,.9)}
-.lvl b{font-weight:700;color:#fff}
-.lvl .track{width:132px;height:8px;border-radius:999px;background:rgba(8,5,12,.55);
-  overflow:hidden;border:1px solid rgba(255,255,255,.1)}
-.lvl .track i{display:block;height:100%;border-radius:999px;
-  background:linear-gradient(90deg,#ffcc22,#fff0a8)}
-.grades{display:flex;gap:7px}
-.gr{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#fff;
-  background:rgba(8,5,12,.52);border:1px solid rgba(255,255,255,.18);
-  border-radius:999px;padding:4px 12px;font-variant-numeric:tabular-nums;
-  backdrop-filter:blur(4px)}
-.gr s{text-decoration:none;font-weight:800;letter-spacing:-.3px}
-
-/* layout */
-section{margin-top:30px}
-h2{font-size:17px;font-weight:700;color:#fff;margin-bottom:14px;
-  display:flex;align-items:baseline;gap:12px;letter-spacing:-.2px}
-h2::before{content:"";width:4px;height:17px;border-radius:2px;background:var(--pink);
-  align-self:center;flex:none}
-h2 em{font-style:normal;font-weight:400;font-size:12.5px;color:var(--faint)}
-.panel{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r);padding:20px 22px}
-.panel h2{font-size:13.5px;margin-bottom:10px}
-.panel h2::before{height:13px;width:3px}
-.grid{display:grid;gap:16px}
-.g3{grid-template-columns:repeat(3,1fr)}
-.g2{grid-template-columns:repeat(2,1fr)}
-
-/* stat tiles */
-.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
-.stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
-  padding:15px 16px 13px;position:relative;overflow:hidden}
-.stat::after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--purple);opacity:.55}
-.stat:nth-child(1)::after{background:var(--pink)}
-.stat:nth-child(2)::after{background:var(--blue)}
-.stat:nth-child(3)::after{background:var(--purple-l)}
-.stat:nth-child(4)::after{background:var(--green)}
-.stat:nth-child(5)::after{background:var(--yellow)}
-.stat:nth-child(6)::after{background:var(--red)}
-.s-label{font-size:10.5px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
-.s-value{font-size:26px;font-weight:700;letter-spacing:-1px;margin-top:5px;line-height:1.1;
-  white-space:nowrap;font-variant-numeric:tabular-nums}
-.s-sub{font-size:11.5px;color:var(--dim);margin-top:4px;height:17px;
-  display:flex;align-items:center;gap:7px;white-space:nowrap}
-.d{font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums}
-.d.up{color:var(--green)} .d.down{color:var(--red)} .d.flat{color:var(--faint);font-weight:400}
-
-/* play rows */
-.plays{border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:var(--panel2)}
-.play{display:grid;align-items:center;gap:13px;padding:10px 18px 10px 14px;
-  grid-template-columns:24px 74px minmax(190px,1fr) 92px 34px 112px 62px 48px 118px;
-  border-top:1px solid rgba(255,255,255,.055);position:relative}
-.play:first-child{border-top:none}
-.play:not(.head)::before{content:"";position:absolute;left:-2px;top:0;bottom:0;width:9px;
-  background:var(--sr,transparent);transform:skewX(-11deg)}
-.play:not(.head):hover{background:rgba(255,255,255,.05)}
-.play.head{font-size:10px;font-weight:500;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--faint);padding:9px 18px 9px 14px;background:rgba(255,255,255,.03)}
-.p-idx{font-size:12.5px;font-weight:600;color:var(--faint);text-align:right;
-  font-variant-numeric:tabular-nums}
-/* lazer's star-rating pill */
-.sr{display:inline-flex;align-items:center;justify-content:center;gap:3px;
-  font-size:11.5px;font-weight:700;border-radius:999px;padding:4px 9px;width:100%;
-  font-variant-numeric:tabular-nums;box-shadow:0 1px 5px rgba(0,0,0,.35)}
-.sr i{font-style:normal;font-size:9.5px;opacity:.9}
-.head .p-star{color:var(--faint)}
-.p-title{font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.p-meta{display:flex;gap:8px;font-size:11.5px;color:var(--faint);margin-top:0;
-  white-space:nowrap;overflow:hidden}
-.p-diff{color:var(--dim);font-weight:500}
-.p-artist{overflow:hidden;text-overflow:ellipsis}
-.p-mods{display:flex;gap:4px;flex-wrap:wrap}
-.mod{font-size:10px;font-weight:700;padding:3px 6px;border-radius:6px;letter-spacing:.02em}
-.mod-increase{background:rgba(255,102,102,.2);color:#ff8f8f}
-.mod-reduction{background:rgba(179,217,68,.2);color:var(--green)}
-.mod-automation{background:rgba(102,204,255,.2);color:var(--blue)}
-.mod-fun{background:rgba(170,136,255,.2);color:var(--purple-l)}
-.mod-nm{background:rgba(255,255,255,.06);color:var(--faint);font-weight:500}
-/* lazer grade badge */
-.grade{font-size:14px;font-weight:800;display:grid;place-items:center;
-  width:30px;height:22px;border-radius:7px;color:#221018;letter-spacing:-.3px;
-  box-shadow:0 1px 5px rgba(0,0,0,.4)}
-.acc-n{font-size:13.5px;font-weight:600;font-variant-numeric:tabular-nums}
-.acc-bar{height:3px;background:rgba(255,255,255,.1);border-radius:2px;margin-top:4px;overflow:hidden}
-.acc-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--green));border-radius:2px}
-.p-pp{font-size:17px;font-weight:700;color:var(--pink);text-align:right;
-  font-variant-numeric:tabular-nums;letter-spacing:-.4px}
-.p-pp small{font-size:9.5px;font-weight:500;color:var(--faint);margin-left:2px}
-.p-ur{text-align:right}
-.ur{font-size:12.5px;font-weight:700;padding:3px 8px;border-radius:999px;
-  font-variant-numeric:tabular-nums}
-.ur-good{background:rgba(179,217,68,.18);color:var(--green)}
-.ur-mid{background:rgba(255,204,34,.16);color:var(--yellow)}
-.ur-bad{background:rgba(255,102,102,.16);color:var(--red)}
-.ur-none{background:rgba(255,255,255,.06);color:var(--faint);font-weight:500}
-.p-misc{display:flex;align-items:center;justify-content:flex-end;gap:9px;
-  font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums}
-.miss{color:var(--red);font-weight:700}
-.fc{color:var(--green);font-weight:700}
-
-/* charts */
-.chart{width:100%;height:auto;display:block;overflow:visible}
-.grid{stroke:rgba(255,255,255,.08);stroke-width:1}
-.axis{fill:var(--faint);font-family:var(--mono);font-size:10px}
-.trend{stroke:var(--yellow);stroke-width:1.8;stroke-dasharray:5 4;opacity:.75}
-.empty{color:var(--faint);font-size:13px;padding:26px 4px;text-align:center}
-
-/* star bands */
-.bands{display:flex;flex-direction:column;gap:13px}
-.band-label{display:flex;justify-content:space-between;font-size:12.5px;color:var(--dim);
-  margin-bottom:5px;font-weight:500}
-.band-n{color:var(--faint);font-size:11px}
-.band-track{position:relative;height:26px;background:rgba(255,255,255,.06);
-  border-radius:999px;overflow:hidden}
-.band-fill{height:100%;border-radius:999px}
-.band-val{position:absolute;right:11px;top:50%;transform:translateY(-50%);
-  font-size:12px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;
-  text-shadow:0 1px 4px rgba(0,0,0,.6)}
-.band-sub{font-size:11px;color:var(--faint);margin-top:3px}
-
-/* histogram */
-.hist{display:flex;gap:10px;align-items:flex-end;height:168px;padding-top:8px}
-.hbar{flex:1;display:flex;flex-direction:column;align-items:center;height:100%}
-.hbar-col{flex:1;width:100%;display:flex;align-items:flex-end;
-  border-bottom:1px solid rgba(255,255,255,.14)}
-.hbar-fill{width:100%;background:linear-gradient(180deg,var(--pink),#7d4fc9);
-  border-radius:8px 8px 0 0;min-height:2px}
-.hbar.zero .hbar-fill{background:rgba(255,255,255,.07)}
-.hbar-n{font-size:12.5px;font-weight:700;margin-top:7px;font-variant-numeric:tabular-nums}
-.hbar-l{font-size:10.5px;color:var(--faint);margin-top:1px}
-
-/* session strip */
-.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:22px}
-.strip .k{font-size:10.5px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
-.strip .v{font-size:23px;font-weight:700;margin-top:4px;letter-spacing:-.6px;
-  font-variant-numeric:tabular-nums}
-.strip .n{font-size:11.5px;color:var(--dim);margin-top:2px;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-
-/* pp scatter */
-.chart-tall{min-height:300px}
-.trend-pp{stroke:var(--purple-l);stroke-width:2;stroke-dasharray:6 5;opacity:.8}
-.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;padding-left:54px}
-.lg{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim)}
-.lg i{width:10px;height:10px;border-radius:50%;display:block}
-.lg .lg-line{width:16px;height:0;border-top:2px dashed var(--purple-l);border-radius:0}
-
-/* donuts */
-.donuts{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
-.donut-wrap{display:flex;align-items:center;gap:24px;flex-wrap:wrap}
-.donut{width:210px;height:210px;flex:none;overflow:visible}
-.seg{transition:stroke-width .14s ease, filter .14s ease;cursor:default}
-.seg:hover{stroke-width:31;filter:brightness(1.18)}
-.dn-big{fill:var(--text);font-size:27px;font-weight:700;letter-spacing:-1px}
-.dn-sub{fill:var(--faint);font-size:11.5px}
-.dn-legend{flex:1;min-width:180px;display:flex;flex-direction:column;gap:7px}
-.dn-row{display:flex;align-items:center;gap:9px;font-size:13px}
-.dn-row i{width:11px;height:11px;border-radius:3px;flex:none}
-.dn-l{color:var(--dim);flex:1}
-.dn-v{font-weight:600;font-variant-numeric:tabular-nums}
-.dn-p{color:var(--faint);font-size:11.5px;width:48px;text-align:right;
-  font-variant-numeric:tabular-nums}
-.dn-note{color:var(--faint);font-size:11.5px;margin-top:5px;padding-top:7px;
-  border-top:1px solid var(--line)}
-
-/* crosshair */
-.crosshair{stroke:rgba(255,255,255,.3);stroke-width:1;stroke-dasharray:3 3;
-  opacity:0;transition:opacity .1s}
-.chart.cross-on .crosshair{opacity:1}
-
-/* map links */
-.p-title{color:var(--text);text-decoration:none;display:inline-flex;align-items:center;gap:5px;
-  max-width:100%;transition:color .13s}
-.p-title:hover{color:var(--pink)}
-.ext{font-size:10px;opacity:0;transform:translateX(-3px);
-  transition:opacity .13s,transform .13s;color:var(--pink);flex:none}
-.p-title:hover .ext{opacity:1;transform:translateX(0)}
-
-/* motion */
-@keyframes riseIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-@keyframes fadeIn{from{opacity:0}to{opacity:1}}
-.hero,.stats,section{animation:riseIn .5s cubic-bezier(.22,.9,.3,1) both}
-section:nth-of-type(1){animation-delay:.05s}
-section:nth-of-type(2){animation-delay:.10s}
-section:nth-of-type(3){animation-delay:.15s}
-section:nth-of-type(4){animation-delay:.20s}
-section:nth-of-type(5){animation-delay:.25s}
-section:nth-of-type(6){animation-delay:.30s}
-.play:not(.head){animation:fadeIn .4s ease both}
-.stat,.panel,.play:not(.head),.sr,.grade,.ur,.mod,.band-fill,.hbar-fill{
-  transition:transform .14s cubic-bezier(.22,.9,.3,1),
-             background-color .14s, box-shadow .14s, border-color .14s}
-.stat:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.2);
-  box-shadow:0 10px 26px rgba(0,0,0,.42)}
-.panel:hover{border-color:rgba(255,255,255,.16)}
-.play:not(.head):hover{transform:translateX(5px)}
-.play:not(.head)::before{transition:width .14s cubic-bezier(.22,.9,.3,1)}
-.play:not(.head):hover::before{width:14px}
-.play:not(.head):hover .sr{transform:scale(1.07)}
-.play:not(.head):hover .grade{transform:scale(1.1)}
-.hbar:hover .hbar-fill{filter:brightness(1.18)}
-.band:hover .band-fill{filter:brightness(1.15)}
-.avatar{transition:transform .2s cubic-bezier(.22,.9,.3,1)}
-.avatar:hover{transform:scale(1.05) rotate(-2deg)}
-.pt{transition:r .12s ease, fill-opacity .12s ease, opacity .12s ease;cursor:pointer}
-.pt:hover{r:8;fill-opacity:1}
-/* hovering a point pushes every other series back */
-.chart.focus .pt{opacity:.14}
-.chart.focus .pt.lit{opacity:1}
-.chart .pt.sel{r:8;fill-opacity:1}
-
-/* cursor-following tooltip for chart points */
-#tip{position:fixed;z-index:200;pointer-events:none;opacity:0;
-  transform:translateY(4px);transition:opacity .1s,transform .1s;
-  background:rgba(12,7,12,.97);border:1px solid rgba(255,255,255,.16);
-  border-radius:10px;padding:8px 11px;font-size:12px;line-height:1.45;
-  color:var(--text);white-space:pre-line;max-width:330px;
-  box-shadow:0 12px 34px rgba(0,0,0,.6)}
-#tip.on{opacity:1;transform:none}
-
-@media (prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation:none!important;transition:none!important}
-}
-
-footer{margin-top:40px;padding-top:18px;border-top:1px solid var(--line);
-  color:var(--faint);font-size:11.5px;display:flex;gap:18px;flex-wrap:wrap}
-footer code{font-family:var(--mono);color:var(--dim)}
-
-@media (max-width:1080px){
-  .stats{grid-template-columns:repeat(3,1fr)}
-  .g3,.g2{grid-template-columns:1fr}
-  .play{grid-template-columns:24px 70px minmax(150px,1fr) 76px 32px 96px 56px 46px;gap:10px}
-  .p-misc{display:none}
-}
-@media (max-width:680px){
-  .wrap{padding:0 14px}
-  .stats{grid-template-columns:repeat(2,1fr)}
-  .play{grid-template-columns:66px minmax(120px,1fr) 88px 52px 44px}
-  .p-idx,.p-mods,.p-grade{display:none}
-  .hero{padding:18px}
-  .who h1{font-size:25px}
-}
-""".replace("TRI_PAGE", tri_page).replace("TRI_HERO", tri_hero)\
-       .replace("COVER_VAR", cover_var).replace("HERO_FALLBACK", hero_fallback)
 
 
 # ------------------------------------------------------------------- render --
 
+def play_payload(score, ur_map):
+    """One score, reduced to what the page draws."""
+    bm = score.get("beatmap") or {}
+    bms = score.get("beatmapset") or {}
+    st = score.get("statistics") or {}
+    failed = not score.get("passed", True)
+    grade = grade_of(score)
+    when = parse_iso(score.get("ended_at") or score.get("created_at"))
+    preview = bms.get("preview_url") or ""
+    if preview.startswith("//"):
+        preview = "https:" + preview
+
+    def hits(*names):
+        return next((st[n] for n in names if st.get(n) is not None), 0)
+
+    return {
+        "id": score.get("id"), "t": int(when.timestamp() * 1000) if when else 0,
+        "s": bms.get("id") or bm.get("beatmapset_id"),
+        "u": bm.get("url") or "", "pv": preview,
+        "n": bms.get("title") or "Unknown map", "a": bms.get("artist") or "",
+        "v": bm.get("version") or "", "sr": bm.get("difficulty_rating") or 0,
+        "acc": (score.get("accuracy") or 0) * 100, "pp": score.get("pp"),
+        "g": "F" if failed else GRADE_LABELS.get(grade, grade[0]),
+        "f": failed, "m": mods_of(score), "mc": score.get("max_combo"),
+        "c": [hits("count_300", "great"), hits("count_100", "ok"),
+              hits("count_50", "meh"), hits("count_miss", "miss")],
+        "ur": (ur_map.get(ost._score_key(score)) or {}).get("ur"),
+        "bpm": bm.get("bpm"), "ar": bm.get("ar"), "od": bm.get("accuracy"),
+        "cs": bm.get("cs"), "len": bm.get("total_length"),
+    }
+
+
+def snap_payload(snap):
+    names = {"pp": "pp", "rank": "global_rank", "country": "country_rank",
+             "acc": "accuracy", "plays": "play_count", "time": "play_time"}
+    return {k: snap.get(v) for k, v in names.items()} if snap else None
+
+
 def render(d):
-    snap, prev, history = d["snap"], d["prev"], d["history"]
-    session_start = d["session_start"]
-    ur_rows = d["ur_rows"]
-    urs = [r["ur"] for r in ur_rows if r.get("ur")]
-    ur_lo = percentile(urs, 0.25) if urs else 0
-    ur_hi = percentile(urs, 0.75) if urs else 0
+    """Fill the page template. All drawing happens in osu-report-ui.html."""
+    snap, ur_map = d["snap"], d["ur_map"]
 
-    out = []
-    A = out.append
+    def ms(value):
+        when = parse_iso(value)
+        return int(when.timestamp() * 1000) if when else None
 
-    # ---- header
-    if d.get("avatar_uri"):
-        av = f"<img class='avatar' src='{d['avatar_uri']}' alt=''>"
-    else:
-        av = f"<div class='avatar ph'>{esc((snap.get('username') or '?')[0].upper())}</div>"
-    if snap.get("user_id"):
-        av = (f"<a class='avatar-link' href='https://osu.ppy.sh/users/{snap['user_id']}' "
-              f"target='_blank' rel='noopener' title='open your osu! profile'>{av}</a>")
-    scope = (f"session · last {d['hours']}h" if d["session_scores"]
-             else f"last {d['hours']}h · no scores")
-
-    A("<div class='bg'><div class='bg-img'></div></div>")
-    A(f"""<div class='toolbar'><div class='wrap'>
-      <a class='tb-logo' href='https://osu.ppy.sh/' target='_blank'
-         rel='noopener' title='osu.ppy.sh'>osu!</a>
-      <a class='tb-item on' href='#session'>session</a>
-      <a class='tb-item' href='#topplays'>top plays</a>
-      <a class='tb-item' href='#progress'>progress</a>
-      <a class='tb-item' href='#consistency'>consistency</a>
-      <span class='tb-right'>{esc(fmt_when(parse_iso(snap['timestamp'])))}</span>
-    </div></div>""")
-
-    banner = ("<div class='hero-banner'><div class='hero-fade'></div></div>"
-              if d.get("cover_uri") else "")
-    A(f"""<div class='wrap'><div class='hero{'' if d.get('cover_uri') else ' plain'}'>
-      {banner}
-      <div class='hero-body'>{av}
-      <div class='who'><h1>{esc(snap.get('username') or 'osu!')}</h1>
-        <div class='sub'>
-          <span>global <b>#{snap['global_rank']:,}</b></span>
-          <span>country <b>#{snap['country_rank']:,}</b></span>
-          <span>{snap['play_count']:,} plays · {fmt_dur(snap.get('play_time'))}</span>
-        </div></div>
-      <div class='spacer'></div>
-      <div class='hero-side'>
-        <div class='tag'>{esc(scope)}</div>
-        <div class='lvl'>LV <b>{snap.get('level') or '–'}</b>
-          <span class='track'><i style='width:{snap.get('level_progress') or 0}%'></i></span>
-          <span>{snap.get('level_progress') or 0}%</span></div>
-        <div class='grades'>
-          <span class='gr'><s style='color:#ffd966'>SS</s>{snap.get('ss') or 0}</span>
-          <span class='gr'><s style='color:#e8eef5'>S</s>{snap.get('s') or 0}</span>
-          <span class='gr'><s style='color:#b3d944'>A</s>{snap.get('a') or 0}</span>
-        </div>
-      </div>
-      </div>
-    </div>""")
-
-    # ---- headline stats, compared against the start of the session
-    base = session_start or prev
-    ranks = lambda v: f"{v:,.0f} ranks"
-    A("<div class='stats'>")
-    A(stat("performance", f"{snap['pp']:,.0f}", "",
-           delta_html(snap["pp"], base and base.get("pp"), lambda v: f"{v:,.1f} pp"),
-           "var(--pink)"))
-    A(stat("global rank", f"#{snap['global_rank']:,}", "",
-           delta_html(snap["global_rank"], base and base.get("global_rank"), ranks, invert=True),
-           "var(--blue)"))
-    A(stat("country", f"#{snap['country_rank']:,}", "",
-           delta_html(snap["country_rank"], base and base.get("country_rank"), ranks, invert=True)))
-    A(stat("hit accuracy", f"{snap['accuracy']:.2f}%", "",
-           delta_html(snap["accuracy"], base and base.get("accuracy"), lambda v: f"{v:.2f}%")))
-    A(stat("play count", f"{snap['play_count']:,}", "",
-           delta_html(snap["play_count"], base and base.get("play_count"),
-                      lambda v: f"{v:,.0f} plays")))
-    A(stat("play time", fmt_dur(snap.get("play_time")), "",
-           delta_html(snap.get("play_time"), base and base.get("play_time"), fmt_dur)))
-    A("</div>")
-
-    # ---- session strip
-    ss = d["session_scores"]
-    if ss:
-        accs = [(s.get("accuracy") or 0) * 100 for s in ss]
-        stars = [(s.get("beatmap") or {}).get("difficulty_rating")
-                 for s in ss if (s.get("beatmap") or {}).get("difficulty_rating")]
-        passed = sum(1 for s in ss if s.get("passed"))
-        best = max(ss, key=lambda s: s.get("pp") or 0)
-        best_title = (best.get("beatmapset") or {}).get("title", "?")
-        s_urs = [d["ur_map"][ost._score_key(s)]["ur"] for s in ss
-                 if ost._score_key(s) in d["ur_map"] and d["ur_map"][ost._score_key(s)].get("ur")]
-        pp_gain = (snap["pp"] - session_start["pp"]) if session_start else None
-
-        A(f"<section id='session'><h2>this session <em>{d['hours']}h window</em></h2>"
-          f"<div class='panel'><div class='strip'>")
-        A(f"<div><div class='k'>plays</div><div class='v'>{len(ss)}</div>"
-          f"<div class='n'>{passed} passed · {len(ss) - passed} failed</div></div>")
-        A(f"<div><div class='k'>avg accuracy</div><div class='v'>{mean(accs):.2f}%</div>"
-          f"<div class='n'>best {max(accs):.2f}%</div></div>")
-        if stars:
-            A(f"<div><div class='k'>avg difficulty</div><div class='v'>{mean(stars):.2f}★</div>"
-              f"<div class='n'>hardest {max(stars):.2f}★</div></div>")
-        if s_urs:
-            A(f"<div><div class='k'>median UR</div><div class='v'>{median(s_urs):.0f}</div>"
-              f"<div class='n'>best {min(s_urs):.0f} · {len(s_urs)} replay{'s' if len(s_urs) != 1 else ''}</div></div>")
-        if pp_gain is not None:
-            A(f"<div><div class='k'>pp gained</div><div class='v' style='color:var(--pink)'>"
-              f"{'+' if pp_gain >= 0 else ''}{pp_gain:.1f}</div>"
-              f"<div class='n'>{len(d['new_pbs'])} new personal best{'s' if len(d['new_pbs']) != 1 else ''}</div></div>")
-        A(f"<div><div class='k'>top play</div><div class='v' style='color:var(--pink)'>"
-          f"{(best.get('pp') or 0):.0f}<small style='font-size:11px;color:var(--faint)'>pp</small></div>"
-          f"<div class='n' title='{esc(best_title)}'>{esc(best_title)}</div></div>")
-        A("</div></div></section>")
-
-    # ---- top plays
-    A(f"<section><h2>best {len(d['session_top'])} this session "
-      f"<em>ranked by pp · UR shown where a replay exists</em></h2>")
-    A(play_table(d["session_top"], d["ur_map"], ur_lo, ur_hi,
-                 f"no passed scores in the last {d['hours']} hours"))
-    A("</section>")
-
-    A(f"<section id='topplays'><h2>all-time top {len(d['best_scores'])}</h2>")
-    A(play_table(d["best_scores"], d["ur_map"], ur_lo, ur_hi, "no top plays returned"))
-    A("</section>")
-
-    # ---- hit + grade composition; this session when there is one to show,
-    # otherwise the lifetime figures so the section is never empty
-    hh = d.get("hits") or {}
-    hit_slices = grade_slices = None
-    if ss:
-        agg = {"300": 0, "100": 0, "50": 0, "miss": 0}
-        for s in ss:
-            st = s.get("statistics") or {}
-            agg["300"] += st.get("count_300") or 0
-            agg["100"] += st.get("count_100") or 0
-            agg["50"] += st.get("count_50") or 0
-            agg["miss"] += st.get("count_miss") or st.get("miss") or 0
-        hit_slices = [("300", agg["300"], "#66ccff"), ("100", agg["100"], "#b3d944"),
-                      ("50", agg["50"], "#ffcc22"), ("miss", agg["miss"], "#ff6666")]
-        tally = {}
-        for s in ss:
-            g = GRADE_LABELS.get(grade_of(s), grade_of(s)[0])
-            tally[g] = tally.get(g, 0) + 1
-        grade_slices = [(g, tally[g], GRADE_RING_COLORS.get(g, "#8b7f92"))
-                        for g in ("SS", "S", "A", "B", "C", "D", "F") if tally.get(g)]
-        scope_note = f"{len(ss)} scores in the last {d['hours']}h"
-        hit_note = "misses included"
-        grade_note = "every score in the window, passes and fails"
-        passed_n = sum(1 for s_ in ss if s_.get("passed"))
-        grade_center = (f"{passed_n / len(ss) * 100:.0f}%", "passed")
-    elif hh.get("count_300") or snap.get("s") or snap.get("a"):
-        hit_slices = [("300", hh.get("count_300") or 0, "#66ccff"),
-                      ("100", hh.get("count_100") or 0, "#b3d944"),
-                      ("50", hh.get("count_50") or 0, "#ffcc22"),
-                      ("miss", hh.get("count_miss") or 0, "#ff6666")]
-        grade_slices = [(g, v, GRADE_RING_COLORS[g]) for g, v in
-                        (("SS", snap.get("ss") or 0), ("S", snap.get("s") or 0),
-                         ("A", snap.get("a") or 0)) if v]
-        scope_note = "lifetime totals — no scores in the window"
-        hit_note = "misses included"
-        grade_note = "SS and S include hidden-mod variants"
-        grade_center = None
-
-    if hit_slices:
-        A(f"<section id='composition'><h2>composition <em>{esc(scope_note)}</em></h2>"
-          f"<div class='donuts'>")
-        A(f"<div class='panel'><h2 style='margin-bottom:14px'>hit accuracy"
-          f"<em>judgement split</em></h2>{svg_donut(hit_slices, hit_note)}</div>")
-        A(f"<div class='panel'><h2 style='margin-bottom:14px'>ranking ratio"
-          f"<em>grades achieved</em></h2>"
-          f"{svg_donut(grade_slices, grade_note, center=grade_center)}</div>")
-        A("</div></section>")
-
-    # ---- every top play, plotted when it was set against what it was worth
-    scatter_src = d.get("best_all") or d["best_scores"]
-    A(f"<section id='ppscatter'><h2>top plays over time "
-      f"<em>{len(scatter_src)} best plays · colour = grade · hover for detail, "
-      f"click to open the map</em></h2>"
-      f"<div class='panel'>{svg_pp_scatter(scatter_src)}</div></section>")
-
-    # ---- progress curves
-    hist = history + [snap]
-    pp_pts = [(parse_iso(h["timestamp"]), h.get("pp")) for h in hist]
-    rk_pts = [(parse_iso(h["timestamp"]), h.get("global_rank")) for h in hist]
-    ac_pts = [(parse_iso(h["timestamp"]), h.get("accuracy")) for h in hist]
-
-    A("<section id='progress'><h2>progress <em>every recorded snapshot</em></h2>"
-      "<div class='grid g3'>")
-    A(f"<div class='panel'><h2 style='margin-bottom:8px'>performance points</h2>"
-      f"{svg_timeseries(pp_pts, '#ff66ab', lambda v: f'{v:,.0f}')}</div>")
-    A(f"<div class='panel'><h2 style='margin-bottom:8px'>global rank <em>higher is better</em></h2>"
-      f"{svg_timeseries(rk_pts, '#66ccff', lambda v: f'{v/1000:,.0f}k', invert=True)}</div>")
-    A(f"<div class='panel'><h2 style='margin-bottom:8px'>hit accuracy</h2>"
-      f"{svg_timeseries(ac_pts, '#b3d944', lambda v: f'{v:.1f}%')}</div>")
-    A("</div></section>")
-
-    # ---- consistency
-    A("<section id='consistency'><h2>consistency "
-      "<em>unstable rate — lower means steadier tapping</em></h2>"
-      "<div class='grid g2'>")
-    A(f"<div class='panel'><h2 style='margin-bottom:8px'>UR over time "
-      f"<em>dot colour = star rating</em></h2>{svg_scatter_trend(ur_rows)}</div>")
-    A(f"<div class='panel'><h2 style='margin-bottom:8px'>UR by difficulty "
-      f"<em>median per band</em></h2>{render_star_bands(ur_rows)}</div>")
-    A("</div></section>")
-
-    dist_scores = ss or d["best_scores"]
-    A(f"<section><h2>accuracy spread "
-      f"<em>{'this session' if ss else 'across your top plays'}</em></h2>"
-      f"<div class='panel'>{render_acc_histogram(dist_scores)}</div></section>")
-
-    # ---- footer
-    ur_note = (f"UR colours are relative to your own history: "
-               f"green ≤ {ur_lo:.0f}, red ≥ {ur_hi:.0f}." if urs else "")
-    A(f"""<footer>
-      <span>{len(history) + 1} snapshots · {len(ur_rows)} replays analysed</span>
-      <span>{esc(ur_note)}</span>
-      <span>circlecore computes UR the stable way; lazer's in-game number reads lower</span>
-      <span><code>osu-report</code></span>
-    </footer></div>""")
-
-    title = f"{snap.get('username', 'osu!')} — session report"
-    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{esc(title)}</title><style>{build_css(d.get('cover_uri'), d.get('cover_ratio'))}</style></head><body>"
-            + "".join(out) + f"<script>{TOOLTIP_JS}</script></body></html>")
-
-
-# Chart points carry their detail in data-tip; this puts it in a box that
-# tracks the cursor. textContent, never innerHTML — map titles are API data.
-TOOLTIP_JS = """
-(function(){
-  var tip=document.createElement('div');tip.id='tip';document.body.appendChild(tip);
-  var pad=14;
-  function place(e){
-    var r=tip.getBoundingClientRect(),x=e.clientX+pad,y=e.clientY+pad;
-    if(x+r.width>innerWidth-8)x=e.clientX-r.width-pad;
-    if(y+r.height>innerHeight-8)y=e.clientY-r.height-pad;
-    tip.style.left=Math.max(8,x)+'px';tip.style.top=Math.max(8,y)+'px';
-  }
-  function show(text,e){tip.textContent=text;tip.classList.add('on');place(e);}
-  function hide(){tip.classList.remove('on');}
-
-  // Plain hover tooltips — donut segments and anything outside a snapping
-  // chart, which drives its own tooltip below.
-  document.addEventListener('mouseover',function(e){
-    var t=e.target.closest&&e.target.closest('[data-tip]');
-    if(!t||t.closest('svg[data-cross]'))return;
-    show(t.getAttribute('data-tip'),e);
-  });
-  document.addEventListener('mousemove',function(e){
-    if(tip.classList.contains('on'))place(e);
-  });
-  document.addEventListener('mouseout',function(e){
-    var t=e.target.closest&&e.target.closest('[data-tip]');
-    if(t&&!t.closest('svg[data-cross]'))hide();
-  });
-
-  // Toolbar underline follows the section actually in view, and updates on
-  // click too — it used to be hard-coded to the first item.
-  var navs=[].slice.call(document.querySelectorAll('.tb-item[href^="#"]'));
-  var secs=navs.map(function(a){return document.querySelector(a.getAttribute('href'));});
-  if(navs.length){
-    var queued=false;
-    function syncNav(){
-      queued=false;
-      var y=scrollY+90,active=0;
-      for(var i=0;i<secs.length;i++){if(secs[i]&&secs[i].offsetTop<=y)active=i;}
-      // pin the last item once the page is scrolled to the bottom
-      if(innerHeight+scrollY>=document.body.offsetHeight-4)active=secs.length-1;
-      for(var j=0;j<navs.length;j++)navs[j].classList.toggle('on',j===active);
+    session = sorted((play_payload(s, ur_map) for s in d["session_scores"]),
+                     key=lambda p: p["t"])
+    best = [play_payload(s, ur_map) for s in d["best_all"] or d["best_scores"]]
+    snaps = timeline(d["history"], snap)
+    start = d["session_start"] or d["prev"]
+    base = snap_payload(start)
+    if base:
+        base["when"] = ms(start.get("timestamp"))
+    data = {
+        "user": {**snap_payload(snap), "id": snap.get("user_id"),
+                 "name": snap.get("username") or "osu!", "avatar": d.get("avatar_uri"),
+                 "level": snap.get("level"), "prog": snap.get("level_progress"),
+                 "ss": snap.get("ss"), "s": snap.get("s"), "a": snap.get("a")},
+        "base": base,
+        "sessOk": d.get("sess_ok", True), "pod": d.get("podium") or [],
+        "when": ms(snap["timestamp"]), "hours": d["hours"],
+        "fresh": len(d["new_pbs"]), "show": [d.get("top", 10), d.get("session_n", 10)],
+        "cover": d.get("cover_uri"), "feat": d.get("feature_uri"),
+        "sets": d.get("map_art") or {}, "sess": session, "best": best,
+        "hist": [{"t": ms(h["timestamp"]), "pp": h.get("pp"), "rank": h.get("global_rank"),
+                  "acc": h.get("accuracy"), "plays": h.get("play_count")} for h in snaps],
+        "ur": [[ms(r.get("played_at")), r["ur"], r.get("stars") or 0, r.get("title") or ""]
+               for r in d["ur_rows"] if r.get("ur") and ms(r.get("played_at"))],
     }
-    addEventListener('scroll',function(){
-      if(!queued){queued=true;requestAnimationFrame(syncNav);}
-    },{passive:true});
-    addEventListener('resize',syncNav,{passive:true});
-    navs.forEach(function(a){a.addEventListener('click',function(){
-      setTimeout(syncNav,60);
-    });});
-    syncNav();
-  }
-
-  // Nearest-point crosshair, the way Highcharts behaves: anywhere inside the
-  // plot the line locks onto the closest point by x and stays there over empty
-  // space, snapping across as another point becomes nearer. The matching
-  // series stays lit while everything else fades back.
-  document.querySelectorAll('svg[data-cross]').forEach(function(svg){
-    var line=svg.querySelector('.crosshair');
-    var pts=[].slice.call(svg.querySelectorAll('.pt'));
-    if(!pts.length)return;
-    var xs=pts.map(function(p){return +p.getAttribute('cx');});
-    var ys=pts.map(function(p){return +p.getAttribute('cy');});
-    var vb=svg.viewBox.baseVal,last=-1;
-
-    function clear(){
-      svg.classList.remove('cross-on','focus');
-      pts.forEach(function(q){q.classList.remove('lit','sel');});
-      last=-1;hide();
-    }
-    svg.addEventListener('mousemove',function(e){
-      var r=svg.getBoundingClientRect();
-      var mx=(e.clientX-r.left)/r.width*vb.width;
-      var my=(e.clientY-r.top)/r.height*vb.height;
-      var i,dx,nx=Infinity;
-      for(i=0;i<xs.length;i++){dx=Math.abs(xs[i]-mx);if(dx<nx)nx=dx;}
-      // within the nearest column, prefer the point closest vertically
-      var best=-1,bd=Infinity;
-      for(i=0;i<xs.length;i++){
-        if(Math.abs(xs[i]-mx)>nx+6)continue;
-        var dy=Math.abs(ys[i]-my);
-        if(dy<bd){bd=dy;best=i;}
-      }
-      if(best<0)return;
-      var p=pts[best];
-      if(line){line.setAttribute('x1',xs[best]);line.setAttribute('x2',xs[best]);}
-      svg.classList.add('cross-on','focus');
-      if(best!==last){
-        var s=p.dataset.series;
-        pts.forEach(function(q){
-          q.classList.toggle('lit',s?q.dataset.series===s:q===p);
-          q.classList.toggle('sel',q===p);
-        });
-        last=best;
-      }
-      show(p.getAttribute('data-tip'),e);
-    });
-    svg.addEventListener('mouseleave',clear);
-  });
-})();
-"""
+    # "<" never appears in the JSON, so a map title can't close the script tag
+    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    title = esc(f"{snap.get('username') or 'osu!'} session report")
+    fill = {"__TITLE__": title, "__DATA__": blob}
+    return re.sub("__TITLE__|__DATA__", lambda m: fill[m.group()],
+                  UI_PATH.read_text(encoding="utf-8"))
 
 
 # ------------------------------------------------------- analysis export --
@@ -2101,7 +1039,7 @@ def render_terminal(d):
     L.append("")
 
     # ---- progress
-    hist = history + [snap]
+    hist = timeline(history, snap)
     cw = min(92, W - 14)
     L.append(term_rule("progress", W))
     for label, key, color, inv, f in (
@@ -2191,7 +1129,8 @@ def show_inline_image(html_path):
     prof = tempfile.mkdtemp(prefix="osu-report-ff")
     try:
         subprocess.run([ff, "--headless", "--profile", prof, "--no-remote",
-                        "--screenshot", str(png), html_path.as_uri()],
+                        # #static skips every entrance animation
+                        "--screenshot", str(png), html_path.as_uri() + "#static"],
                        check=True, timeout=180,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (subprocess.SubprocessError, OSError) as e:
@@ -2208,7 +1147,6 @@ def show_inline_image(html_path):
 
 
 # --------------------------------------------------------------------- data --
-
 
 
 def image_size(raw):
@@ -2321,12 +1259,68 @@ def prune_image_cache(keep=6):
     """Covers change; stale entries shouldn't pile up."""
     if not IMG_CACHE.is_dir():
         return
-    files = sorted(IMG_CACHE.iterdir(), key=lambda p: p.stat().st_mtime)
+    files = sorted((p for p in IMG_CACHE.iterdir() if p.is_file()),
+                   key=lambda p: p.stat().st_mtime)
     for f in files[:-keep]:
         try:
             f.unlink()
         except OSError:
             pass
+
+
+def fetch_map_image(url, size, quality=68):
+    """One beatmap image as a small data URI, cached on disk. None on failure."""
+    if not (url or "").startswith("https://assets.ppy.sh/"):
+        return None
+    cached = MAP_CACHE / hashlib.sha1(f"{url}|{size}|{quality}".encode()).hexdigest()[:20]
+    try:
+        uri = cached.read_text()
+        os.utime(cached)
+        return uri
+    except OSError:
+        pass
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "osu-report"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read(3_000_000)
+        ctype = "image/jpeg"
+        try:
+            import io
+            from PIL import Image, ImageOps
+            im = ImageOps.fit(Image.open(io.BytesIO(raw)).convert("RGB"), size)
+            buf = io.BytesIO()
+            im.save(buf, "WEBP", quality=quality, method=6)
+            raw, ctype = buf.getvalue(), "image/webp"
+        except ImportError:
+            if len(raw) > 60_000:       # can't shrink it, so leave it out
+                return None
+        uri = f"data:{ctype};base64,{base64.b64encode(raw).decode()}"
+        cached.write_text(uri)
+        return uri
+    except Exception:
+        return None         # artwork is decoration; the report works without it
+
+
+def fetch_map_art(scores, best, feature=None, keep=400):
+    """({set id: thumbnail}, featured play's banner, larger art for the top three)."""
+    MAP_CACHE.mkdir(parents=True, exist_ok=True)
+    urls = {}
+    for s in scores:
+        bms = s.get("beatmapset") or {}
+        covers = bms.get("covers") or {}
+        if bms.get("id"):
+            urls.setdefault(bms["id"], covers.get("list@2x") or covers.get("list"))
+    with ThreadPoolExecutor(8) as pool:
+        banner = pool.submit(fetch_map_image, (((feature or {}).get("beatmapset") or {})
+                             .get("covers") or {}).get("cover@2x"), (1500, 460), 74)
+        podium = pool.map(lambda s: fetch_map_image(
+            (((s.get("beatmapset") or {}).get("covers") or {}).get("list@2x")),
+            (300, 220), 84), best[:3])
+        art = dict(zip(urls, pool.map(lambda u: fetch_map_image(u, (200, 122)), urls.values())))
+    files = sorted(MAP_CACHE.iterdir(), key=lambda p: p.stat().st_mtime)
+    for f in files[:-keep]:
+        f.unlink(missing_ok=True)
+    return {k: v for k, v in art.items() if v}, banner.result(), [p for p in podium if p]
 
 
 def fetch_avatar(url):
@@ -2338,6 +1332,9 @@ def gather(args):
     history = ost.load_jsonl(ost.HISTORY_PATH)
     ur_map = {e["key"]: e for e in ost.load_jsonl(ost.SCORE_UR_LOG)}
     cutoff = datetime.now(timezone.utc) - timedelta(hours=args.hours)
+
+    map_art, feature, podium = {}, None, []
+    sess_ok = False
 
     if args.offline:
         if not history:
@@ -2378,12 +1375,18 @@ def gather(args):
         try:
             recent = ost.api_get(token, f"/users/{snap['user_id']}/scores/recent",
                                  {"limit": 100, "include_fails": 1, "mode": cfg["mode"]})
+            sess_ok = True
         except urllib.error.HTTPError:
             recent = []
         session_scores = [s for s in recent
                           if (parse_iso(s.get("ended_at") or s.get("created_at")) or cutoff) >= cutoff]
         session_top = sorted([s for s in session_scores if s.get("passed")],
-                             key=lambda s: -(s.get("pp") or 0))[:args.session_top]
+                             key=lambda s: -(s.get("pp") or 0))[:args.session_top or 10]
+
+        # the digest and the terminal view have no use for artwork
+        if not (args.brief or args.term):
+            map_art, feature, podium = fetch_map_art(best_all + session_scores, best_all,
+                                                     session_top[0] if session_top else None)
 
         if not args.fast:
             need = [s for s in best_scores + session_top
@@ -2416,6 +1419,9 @@ def gather(args):
         "ur_map": ur_map, "ur_rows": list(ur_map.values()),
         "avatar_uri": avatar, "cover_uri": cover,
         "cover_ratio": cover_ratio, "hits": hits,
+        "map_art": map_art, "feature_uri": feature,
+        "podium": podium, "sess_ok": sess_ok,
+        "top": args.top, "session_n": args.session_top or 5,
     }
 
 
@@ -2520,7 +1526,7 @@ def main():
     ap = argparse.ArgumentParser(description="osu! session report as an HTML dashboard")
     ap.add_argument("--hours", type=int, default=6, help="session window (default 6)")
     ap.add_argument("--top", type=int, default=10, help="all-time top N (default 10)")
-    ap.add_argument("--session-top", type=int, default=10, help="best N this session (default 10)")
+    ap.add_argument("--session-top", type=int, help="best N this session (default 5 in the page, 10 elsewhere)")
     ap.add_argument("--fast", action="store_true", help="cached UR only, no replay downloads")
     ap.add_argument("--offline", action="store_true", help="render from local logs, no API")
     ap.add_argument("--no-open", action="store_true", help="write the file only")
@@ -2532,7 +1538,7 @@ def main():
     ap.add_argument("--brief", action="store_true",
                     help="print the Markdown analysis digest to stdout")
     ap.add_argument("--embed-font", action="store_true",
-                    help="inline the webfont (+150KB) so the file travels")
+                    help="does nothing now: the font is always included")
     ap.add_argument("--copy", action="store_true",
                     help="also put the Markdown digest on the clipboard")
     ap.add_argument("--no-color", action="store_true", help="plain terminal output")
@@ -2540,9 +1546,8 @@ def main():
     ap.add_argument("--out", help=f"output path (default {REPORT_DIR})")
     args = ap.parse_args()
 
-    if args.embed_font:
-        global EMBED_FONT
-        EMBED_FONT = True
+    if not UI_PATH.exists():
+        sys.exit(f"{UI_PATH.name} not found next to osu-report. Run the installer again.")
 
     data = gather(args)
 

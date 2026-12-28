@@ -33,7 +33,7 @@ for c in "$HOME/.config/caelestia/hypr-user.conf" "$HOME/.config/hypr/custom.con
     fi
 done
 
-for f in osu-report osu-stats osu-session-watch.sh; do
+for f in osu-report osu-report-ui.html osu-stats osu-session-watch.sh; do
     [ -e "$BIN/$f" ] && rm -f "$BIN/$f" && ok "removed $f"
 done
 

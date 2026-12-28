@@ -9,10 +9,9 @@ osu-report                  # full dashboard, opens in your browser
 osu-report --term           # draw it in the terminal instead
 osu-report --brief          # Markdown digest to stdout
 osu-report --brief --copy   # ...and straight onto your clipboard
-osu-report --hours 3        # narrow the session window (default 6)
+osu-report --hours 3        # narrow the session window (default 6; osu! only shares about the last 24 hours, up to 100 plays)
 osu-report --fast           # skip replay downloads, use what's cached
 osu-report --offline        # no network at all; render from local logs
-osu-report --embed-font     # inline the webfont so the file travels
 osu-report --image          # draw the report inline in the terminal
 ```
 
@@ -23,7 +22,7 @@ osu-report --image          # draw the report inline in the terminal
 | Flag | Does |
 |---|---|
 | `--top N` | how many all-time best plays to list (default 10) |
-| `--session-top N` | how many of the session's best to list (default 10) |
+| `--session-top N` | how many of the session's best to list (default 5 in the browser, 10 in the terminal) |
 | `--out PATH` | write the report somewhere specific |
 | `--no-open` | build the report but don't launch a browser |
 | `--notify` | send a desktop notification too (Linux) |
@@ -92,6 +91,19 @@ then run the shortcut in your Startup folder again.
 
 ---
 
+## Inside the report
+
+| | |
+|---|---|
+| **Replay session** | plays your session back in order, one hit circle per play. Arrow keys step through it |
+| **Sound** | off until you turn it on |
+| **Hear it** | streams the map's preview from `b.ppy.sh`, only when you press it |
+| **Share card** | makes a 1200×630 PNG on your machine. Nothing is uploaded |
+
+Animations switch off if your system asks for reduced motion.
+
+---
+
 ## The AI digest
 
 ```bash
@@ -113,6 +125,7 @@ correctly, so the model doesn't draw the wrong conclusion.
 
 ```
 ~/.local/bin/osu-report              the dashboard generator
+~/.local/bin/osu-report-ui.html      the page it fills in
 ~/.local/bin/osu-stats               text summary (also the shared API layer)
 ~/.local/bin/osu-session-watch.sh    the background watcher
 ~/.config/osu-tracker/config.json    your credentials (chmod 600)
@@ -135,7 +148,10 @@ correctly, so the model doesn't draw the wrong conclusion.
 | Data & reports | `%LOCALAPPDATA%\osu-tracker\` |
 
 Reports rotate automatically — the last 5 HTML files and 40 digests are kept.
-Total disk use settles around 3 MB.
+Each report is about 1.2 to 1.5 MB, because its font and artwork are built in, so
+total disk use settles around 9 MB plus 1 MB of cached beatmap art.
+
+Every report is one file. You can send it to someone and it still works.
 
 ---
 

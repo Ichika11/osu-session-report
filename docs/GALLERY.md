@@ -4,30 +4,31 @@
 
 ## The dashboard
 
-Takes its colour from your profile banner.
+Your pp, what changed, and every play of the session as a hit circle. Press
+**Replay session** to watch it back in order.
 
 ![The dashboard](dashboard.jpg)
 
+## The session
+
+The best play gets its own banner. Retries of the same map are grouped, so you
+can see whether they got you anywhere, next to your record on that map.
+
+![Best play and retries](composition.jpg)
+
 ## Top plays
 
-Every row links to its map. UR shown wherever a replay exists.
+All 100, with search, sorting and grade filters. Open a row for the full stats.
 
 ![Top plays](top-plays.jpg)
 
-## Composition and history
+## Growth and consistency
 
-Rings break down the session's judgements and grades. The scatter plots all 100
-of your top plays — when you set them against what they were worth. Hovering
-locks a crosshair to the nearest point and lifts its whole grade series.
+Performance, rank, accuracy and play count over 7 days, 30 days or everything
+recorded. Unstable rate is compared before and after on maps of similar star
+rating, so playing harder maps doesn't skew it.
 
-![Composition and top plays over time](composition.jpg)
-
-## Progress and consistency
-
-Progress curves for pp, rank and accuracy. Unstable rate over time, coloured by
-star rating, and median UR per difficulty band.
-
-![Progress and consistency](charts.jpg)
+![Growth and consistency](charts.jpg)
 
 ## In the terminal
 

@@ -68,7 +68,7 @@ if ($missing.Count -eq 0) {
 # ------------------------------------------------------------------- files --
 Step "3. Installing to $AppDir"
 New-Item -ItemType Directory -Force -Path $AppDir, $DataDir | Out-Null
-foreach ($f in @('osu-report', 'osu-stats', 'osu-session-watch.ps1')) {
+foreach ($f in @('osu-report', 'osu-report-ui.html', 'osu-stats', 'osu-session-watch.ps1')) {
     $from = Join-Path $Src (Join-Path 'bin' $f)
     if (-not (Test-Path $from)) { $from = Join-Path $Src $f }
     Copy-Item $from (Join-Path $AppDir $f) -Force
